@@ -48,7 +48,7 @@ object MiniTavernApi {
 
     private fun http(
         path: String, method: String, body: String?,
-        bearer: String? = null, cookie: String? = null,
+        bearer: String? = null, cookie: String? = null, sameOrigin: Boolean = false,
     ): Pair<Int, String> {
         val conn = URL(BASE + path).openConnection() as HttpURLConnection
         conn.requestMethod = method
@@ -56,6 +56,11 @@ object MiniTavernApi {
         conn.readTimeout = 300_000
         conn.setRequestProperty("User-Agent", UA)
         conn.setRequestProperty("Content-Type", "application/json")
+        if (sameOrigin) {
+            conn.setRequestProperty("Origin", "https://www.dzmm.ai")
+            conn.setRequestProperty("Referer", "https://www.dzmm.ai/tasks")
+            conn.setRequestProperty("Sec-Fetch-Site", "same-origin")
+        }
         bearer?.let { conn.setRequestProperty("Authorization", "Bearer $it") }
         cookie?.let { conn.setRequestProperty("Cookie", "sb-rls-auth-token=$it") }
         if (body != null) {
@@ -287,6 +292,20 @@ object MiniTavernApi {
         QuotaInfo(total = credit, used = 0)
     }
 
+    /** credits.getBalance -> 余额对象（credit 永久 / bonusCredit 临时 / total）。 */
+    fun balance(cookie: String): Result<JSONObject> = runCatching {
+        val tok = token(cookie)
+        val inp = JSONObject()
+            .put("json", JSONObject.NULL)
+            .put("meta", JSONObject().put("values", JSONArray().put("undefined")).put("v", 1))
+        val path = "/api/trpc/credits.getBalance?input=" +
+            java.net.URLEncoder.encode(inp.toString(), "UTF-8")
+        val (code, text) = http(path, "GET", null, bearer = tok)
+        if (code !in 200..299) throw UpstreamHttpError(code, "balance HTTP $code ${text.take(200)}")
+        JSONObject(text).optJSONObject("result")?.optJSONObject("data")
+            ?.optJSONObject("json") ?: JSONObject()
+    }
+
     // ---- 生图次数 / 搜索次数（对应网页 /settings/credits）------------------
 
     /** credits.getQuotaOverview -> 配额数组（生图/编辑/搜索/每日重置）。 */
@@ -370,6 +389,59 @@ object MiniTavernApi {
         val (c2, t2) = http("/api/trpc/credits.checkin", "POST", body, bearer = tok)
         if (c2 !in 200..299) throw UpstreamHttpError(c2, "checkin HTTP $c2 ${t2.take(200)}")
         t2
+    }
+
+    /** 任务列表：含 canClaim/claimed/reward/creditType/status。 */
+    fun tasks(cookie: String): Result<JSONArray> = runCatching {
+        val tok = token(cookie)
+        val inp = JSONObject()
+            .put("json", JSONObject.NULL)
+            .put("meta", JSONObject().put("values", JSONArray().put("undefined")).put("v", 1))
+        val path = "/api/trpc/tasks.list?input=" +
+            java.net.URLEncoder.encode(inp.toString(), "UTF-8")
+        val (code, text) = http(path, "GET", null, bearer = tok)
+        if (code !in 200..299) throw UpstreamHttpError(code, "tasks HTTP $code ${text.take(200)}")
+        JSONObject(text).optJSONObject("result")?.optJSONObject("data")
+            ?.optJSONObject("json")?.optJSONArray("tasks") ?: JSONArray()
+    }
+
+    /** 领取单个任务奖励 tasks.claim {taskKey}。 */
+    fun claim(cookie: String, taskKey: String): Result<JSONObject> = runCatching {
+        val tok = token(cookie)
+        val body = JSONObject().put("taskKey", taskKey).toString()
+        val (code, text) = http("/api/trpc/tasks.claim", "POST", body,
+            bearer = tok, sameOrigin = true)
+        if (code !in 200..299) throw UpstreamHttpError(code, "claim HTTP $code ${text.take(200)}")
+        val j = JSONObject(text)
+        val ej = j.optJSONObject("result")?.optJSONObject("data")?.optJSONObject("json") ?: j
+        if (ej.has("error")) {
+            val er = ej.optJSONObject("error")?.optJSONObject("json")
+            error(er?.optString("message") ?: "领取失败")
+        } else {
+            ej
+        }
+    }
+
+    /** 领取全部 canClaim 的积分任务，返回 [{taskKey,title,reward,success,message}]。 */
+    fun claimAvailable(cookie: String): Result<JSONArray> = runCatching {
+        val out = JSONArray()
+        val list = tasks(cookie).getOrDefault(JSONArray())
+        for (i in 0 until list.length()) {
+            val t = list.optJSONObject(i) ?: continue
+            val key = t.optString("key")
+            if (key == "daily_checkin") continue // 签到单独走两步流程
+            if (t.optBoolean("canClaim") && !t.optBoolean("claimed")) {
+                val r = claim(cookie, key)
+                out.put(JSONObject()
+                    .put("taskKey", key)
+                    .put("title", t.optString("title"))
+                    .put("reward", t.opt("reward"))
+                    .put("success", r.isSuccess)
+                    .put("message", r.getOrNull()?.optString("message", "") ?: r.exceptionOrNull()?.message ?: ""))
+                Thread.sleep(400)
+            }
+        }
+        out
     }
 
     /** 下载生成的图片（返回原始字节）。 */

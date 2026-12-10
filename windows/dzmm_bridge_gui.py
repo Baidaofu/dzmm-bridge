@@ -72,16 +72,24 @@ class App:
         ttk.Button(ctl, text="启动", command=self._start).pack(side="left", padx=2)
         ttk.Button(ctl, text="停止", command=self._stop).pack(side="left", padx=2)
         ttk.Button(ctl, text="复制地址", command=self._copy_addr).pack(side="left", padx=2)
+        ttk.Label(ctl, text="  端口：").pack(side="left")
+        self.port_var = tk.StringVar(value=str(self.cfg.port))
+        ttk.Entry(ctl, textvariable=self.port_var, width=7,
+                  font=MONO).pack(side="left", padx=2)
+        ttk.Button(ctl, text="改端口", command=self._set_port).pack(side="left", padx=2)
 
         # 账号表
         mid = ttk.LabelFrame(self.root, text="游客号池（cookie = 一个账号；token 自动刷新）",
                              padding=6)
         mid.pack(fill="both", expand=True, padx=10, pady=4)
-        cols = ("active", "label", "cookie", "enabled")
+        cols = ("active", "label", "permanent", "temporary", "image",
+                "cookie", "enabled")
         self.tree = ttk.Treeview(mid, columns=cols, show="headings", height=10)
-        for c, t, w in [("active", "启用中", 60), ("label", "备注名", 130),
-                        ("cookie", "cookie (sb-rls-auth-token)", 460),
-                        ("enabled", "可用", 50)]:
+        for c, t, w in [("active", "启用中", 52), ("label", "备注名", 110),
+                        ("permanent", "永久积分", 72), ("temporary", "临时积分", 72),
+                        ("image", "生图次数", 68),
+                        ("cookie", "cookie (sb-rls-auth-token)", 360),
+                        ("enabled", "可用", 44)]:
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="w")
         sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
@@ -97,7 +105,7 @@ class App:
         ttk.Button(btns, text="编辑", command=self._edit).pack(side="left", padx=2)
         ttk.Button(btns, text="删除", command=self._delete).pack(side="left", padx=2)
         ttk.Button(btns, text="删除全部", command=self._clear).pack(side="left", padx=2)
-        ttk.Button(btns, text="查额度", command=self._balance).pack(side="left", padx=2)
+        ttk.Button(btns, text="批量查额度", command=self._batch_quota).pack(side="left", padx=2)
         ttk.Button(btns, text="导入", command=self._import).pack(side="left", padx=2)
         ttk.Button(btns, text="导出", command=self._export).pack(side="left", padx=2)
 
@@ -110,7 +118,7 @@ class App:
         self.quota_lbl.grid(row=0, column=0, columnspan=5, sticky="w")
         ttk.Button(quota, text="刷新额度", command=self._refresh_quota).grid(row=1, column=0, padx=2, pady=6)
         ttk.Button(quota, text="生图…", command=self._draw_gui).grid(row=1, column=1, padx=2, pady=6)
-        ttk.Button(quota, text="签到", command=self._checkin_gui).grid(row=1, column=2, padx=2, pady=6)
+        ttk.Button(quota, text="签到+领奖", command=self._checkin_gui).grid(row=1, column=2, padx=2, pady=6)
         ttk.Button(quota, text="复制生图地址", command=self._copy_img_addr).grid(row=1, column=3, padx=2, pady=6)
 
         logf = ttk.LabelFrame(self.root, text="日志", padding=6)
@@ -152,10 +160,15 @@ class App:
             self.tree.delete(r)
         active = self.cfg.active_label
         for a in self.cfg.accounts:
+            q = a.get("_quota") or {}
             self.tree.insert("", "end", values=(
                 "★" if a.get("label") == active else "",
                 a.get("label", ""),
-                (a.get("cookie") or "")[:72] + "…",
+                q.get("permanent", "…") if a.get("_checked") else "—",
+                q.get("temporary", "…") if a.get("_checked") else "—",
+                (f"{q.get('image_remaining')}/{q.get('image_limit')}"
+                 if q.get("image_remaining") is not None else "—") if a.get("_checked") else "—",
+                (a.get("cookie") or "")[:46] + "…",
                 "是" if a.get("enabled", True) else "否",
             ))
 
@@ -288,6 +301,53 @@ class App:
                 self.root.after(0, lambda: self.quota_var.set(f"查询失败：{e}"))
         self._bg(work)
 
+    def _batch_quota(self):
+        """批量检测所有账号：永久/临时积分 + 生图次数。"""
+        if not self.cfg.accounts:
+            messagebox.showinfo("提示", "没有账号")
+            return
+        self._log(f"批量查询 {len(self.cfg.accounts)} 个账号额度中（低速串行）…")
+        def work():
+            up = core.Upstream(self.cfg)
+            ok = 0
+            for a in self.cfg.accounts:
+                try:
+                    bal = up.balance(a) or {}
+                    q = up.quota(a) or []
+                    image = next((x for x in q if isinstance(x, dict)
+                                  and x.get("id") == "image_generation"), {})
+                    a["_quota"] = {
+                        "permanent": bal.get("credit"),
+                        "temporary": bal.get("bonusCredit"),
+                        "total": bal.get("total"),
+                        "image_remaining": image.get("remaining"),
+                        "image_limit": image.get("limit"),
+                    }
+                    a["_checked"] = True
+                    ok += 1
+                    self.q.put(f"{a['label']}: 永久{bal.get('credit')} "
+                               f"临时{bal.get('bonusCredit')} "
+                               f"生图{image.get('remaining')}/{image.get('limit')}")
+                except Exception as e:
+                    a["_quota"] = {"permanent": "ERR", "temporary": "ERR"}
+                    a["_checked"] = True
+                    self.q.put(f"{a['label']}: 查询失败 {str(e)[:60]}")
+                time.sleep(0.15)
+            self.q.put(f"批量查询完成，成功 {ok}/{len(self.cfg.accounts)}")
+            self.root.after(0, self._reload_table)
+        self._bg(work)
+
+    def _set_port(self):
+        raw = self.port_var.get().strip()
+        try:
+            port = int(raw)
+            self.cfg.set_port(port)
+            self.port_var.set(str(port))
+            messagebox.showinfo("完成", f"端口已设为 {port}，重启服务后生效")
+            self._log(f"端口已设为 {port}（重启生效）")
+        except Exception as e:
+            messagebox.showerror("失败", str(e))
+
     def _draw_gui(self):
         a = self.cfg.active_account()
         if not a:
@@ -336,10 +396,29 @@ class App:
         if not a:
             messagebox.showinfo("提示", "没有启用账号")
             return
-        self._log("签到中…")
+        self._log("签到+领奖中…")
         def work():
-            r = core.Upstream(self.cfg).checkin(a)
-            self.q.put(f"签到结果：{r}")
+            up = core.Upstream(self.cfg)
+            r = up.checkin(a)
+            if r.get("success"):
+                self.q.put(f"签到成功：{r.get('message', '')}")
+            elif r.get("alreadyCheckedIn"):
+                self.q.put("今天已签到过")
+            else:
+                self.q.put(f"签到失败：{r.get('error', r)}")
+            # 领取可领积分任务
+            claimed = r.get("claimed")
+            if claimed is None:
+                claimed = up.claim_available(a)
+            got = [c for c in claimed if c.get("success")]
+            if got:
+                total = sum((c.get("reward") or 0) for c in got if isinstance(c.get("reward"), (int, float)))
+                names = [c.get("title") or c.get("taskKey") for c in got]
+                self.q.put(f"额外领取 {len(got)} 项奖励(+{total}积分)：{'、'.join(map(str,names))}")
+            else:
+                self.q.put("没有可额外领取的积分任务")
+            bal = up.balance(a) or {}
+            self.q.put(f"当前：永久 {bal.get('credit')} / 临时 {bal.get('bonusCredit')} / 共 {bal.get('total')}")
             self.root.after(0, self._refresh_quota)
         self._bg(work)
 

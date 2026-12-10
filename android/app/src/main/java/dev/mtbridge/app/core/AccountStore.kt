@@ -75,7 +75,8 @@ class AccountStore(private val ctx: Context) {
     }
 
     private fun JSONObject.toAccount() = Account(
-        uuid = optString("uuid"),
+        // 跨端兼容：Windows 导出用 cookie 字段，Android 用 uuid；二者等价
+        uuid = optString("uuid").ifEmpty { optString("cookie") },
         clientId = optString("clientId"),
         sub = optString("sub"),
         token = optString("token"),
@@ -174,9 +175,12 @@ class AccountStore(private val ctx: Context) {
         _accounts.value.forEach { a ->
             arr.put(JSONObject().apply {
                 put("uuid", a.uuid)
+                // 跨端公共字段：Windows 读 cookie/label/enabled
+                put("cookie", a.uuid)   // Android 的 uuid 实际存的是 dzmm cookie
+                put("label", a.label.ifEmpty { a.note })
+                put("enabled", true)
                 put("clientId", a.clientId)
                 put("sub", a.sub)
-                put("label", a.label)
                 put("note", a.note)
                 put("token", a.token)
                 put("tokenExp", a.tokenExp)
@@ -186,7 +190,7 @@ class AccountStore(private val ctx: Context) {
             })
         }
         return JSONObject().apply {
-            put("format", "mtbridge-accounts")
+            put("format", "dzmm-bridge-accounts")
             put("version", 1)
             put("exportedAt", System.currentTimeMillis())
             put("count", arr.length())

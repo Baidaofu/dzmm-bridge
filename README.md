@@ -36,10 +36,20 @@
 | GET | `/v1/models` | 模型列表 |
 | POST | `/v1/chat/completions` | 对话（OpenAI 格式，支持 stream） |
 | POST | `/v1/images/generations` | 生图（OpenAI 格式），body `{"prompt":"a cat","n":1}` |
-| POST | `/v1/checkin` | 每日签到 |
+| POST | `/v1/checkin` | 每日签到 + 自动领取可领积分任务 |
+| POST | `/v1/checkin/all` | 签到+领奖（body `{"label":"号1"}`，不传则当前号） |
 | GET | `/v1/quota` | 生图次数/搜索次数/积分 |
+| GET | `/v1/accounts/detail` | 批量查所有号：永久积分/临时积分/生图次数 |
+| POST | `/v1/config/port` | 改监听端口（body `{"port":8787}`，重启生效） |
 | GET | `/v1/status` | 状态（含配额） |
 | GET | `/v1/images/get?url=...` | 图片下载代理 |
+
+## v1.1.0 新增
+
+- **多账号批量额度**：列表一次显示每个号的剩余积分与生图次数，区分**永久积分**（credit）与**临时积分**（bonusCredit，即将过期的单独标注）。
+- **签到+领奖**：签到时自动把当前可领取的一次性积分任务（如生图任务 +5）一起领取。
+- **手机 ↔ 电脑账户互导**：两端统一用 `dzmm-bridge-accounts v1` 格式导出/导入（公共字段 `label` + `cookie`），导出的 JSON 可直接另一端导入。
+- **可设置端口**：界面/API 修改监听端口。
 
 ## 从源码构建
 

@@ -72,6 +72,7 @@ class ProxyService : Service() {
             port = port,
             activeAccount = { app.store.active },
             onModels = { uuid -> app.cachedModels(uuid) },
+            allAccounts = { app.store.accounts.value },
         )
         if (!s.start()) {
             // 常见原因：另一个 mtbridge（debug/release 两份）正占着 8787。

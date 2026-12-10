@@ -33,6 +33,7 @@ class ProxyServer(
     private val port: Int,
     private val activeAccount: () -> Account?,
     private val onModels: (String) -> Pair<String, List<MiniTavernApi.RemoteModel>>,
+    private val allAccounts: () -> List<Account> = { emptyList() },
 ) {
 
     private var socket: ServerSocket? = null
@@ -95,6 +96,8 @@ class ProxyServer(
                 req.method == "OPTIONS" -> respond(out, 204, "", null)
                 req.method == "GET" && path.endsWith("/models") -> serveModels(out, path)
                 req.method == "GET" && path.contains("/models/") -> serveModel(out, path)
+                req.method == "GET" && path.endsWith("/accounts/detail") ->
+                    serveAccountsDetail(out)
                 req.method == "GET" && path.endsWith("/quota") ->
                     serveQuota(out)
                 req.method == "GET" && (path.endsWith("/status") || path == "/") ->
@@ -301,7 +304,7 @@ class ProxyServer(
             .put("task", r))
     }
 
-    /** POST /v1/checkin — 每日签到。 */
+    /** POST /v1/checkin — 每日签到 + 顺带领取可领积分任务。 */
     private fun serveCheckin(out: java.io.OutputStream) {
         val acc = activeAccount()
         if (acc == null) return json(out, 503, JSONObject().put("error",
@@ -311,7 +314,40 @@ class ProxyServer(
                 JSONObject().put("message", "签到失败: ${it.message}")))
         }
         val obj = runCatching { JSONObject(r) }.getOrDefault(JSONObject().put("result", r))
+        val claimed = MiniTavernApi.claimAvailable(acc.uuid).getOrDefault(JSONArray())
+        obj.put("claimed", claimed)
         json(out, 200, obj)
+    }
+
+    /** GET /v1/accounts/detail — 批量查所有账号额度（永久/临时积分+生图次数）。 */
+    private fun serveAccountsDetail(out: java.io.OutputStream) {
+        val arr = JSONArray()
+        for (acc in allAccounts()) {
+            val item = JSONObject()
+            item.put("label", acc.displayName)
+            item.put("enabled", java.lang.Boolean.TRUE)
+            item.put("permanent", JSONObject.NULL)
+            item.put("temporary", JSONObject.NULL)
+            item.put("total", JSONObject.NULL)
+            item.put("image_remaining", JSONObject.NULL)
+            item.put("image_limit", JSONObject.NULL)
+            try {
+                val bal = MiniTavernApi.balance(acc.uuid).getOrNull()
+                if (bal != null) {
+                    item.put("permanent", bal.optInt("credit"))
+                    item.put("temporary", bal.optInt("bonusCredit"))
+                    item.put("total", bal.optInt("total"))
+                }
+                val q = MiniTavernApi.quotaOverview(acc.uuid).getOrNull()
+                q?.optJSONObject("image_generation")?.let {
+                    item.put("image_remaining", it.optInt("remaining"))
+                    item.put("image_limit", it.optInt("limit"))
+                }
+            } catch (_: Exception) {}
+            arr.put(item)
+            Thread.sleep(150)
+        }
+        json(out, 200, JSONObject().put("accounts", arr))
     }
 
     /** GET /v1/images/get?url=/api/draw/image/... — 图片下载代理。 */

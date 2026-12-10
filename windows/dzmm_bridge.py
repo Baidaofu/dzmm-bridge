@@ -136,6 +136,17 @@ class Config:
         # 真正的每日签到（不是月卡 points-card/checkin）
         return self.base + "/api/trpc/credits.checkin"
 
+    @property
+    def tasks_url(self) -> str:
+        inp = {"json": None, "meta": {"values": ["undefined"], "v": 1}}
+        from urllib.parse import quote
+        q = quote(json.dumps(inp, separators=(",", ":")), safe="")
+        return self.base + "/api/trpc/tasks.list?input=" + q
+
+    @property
+    def claim_url(self) -> str:
+        return self.base + "/api/trpc/tasks.claim"
+
     def problems(self) -> list[str]:
         errs = []
         if not self.base.startswith(("http://", "https://")):
@@ -178,6 +189,17 @@ class Config:
     def save(self) -> None:
         self._raw["accounts"] = self.accounts
         self._raw["active"] = self.active_label
+        self._raw.setdefault("listen", {})["port"] = self.port
+        _write_json(self.path, self._raw)
+        self._mtime = self._stat()
+
+    def set_port(self, port: int) -> None:
+        """修改监听端口并持久化（重启服务后生效）。"""
+        port = int(port)
+        if not (0 < port <= 65535):
+            raise ValueError("端口必须在 1-65535 之间")
+        self.port = port
+        self._raw.setdefault("listen", {})["port"] = port
         _write_json(self.path, self._raw)
         self._mtime = self._stat()
 
@@ -462,6 +484,75 @@ class Upstream:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    def _trpc_post(self, url: str, obj: dict, account: dict) -> dict:
+        """带同源头的 tRPC POST（避免 fact#182 的 403 来源守卫）。"""
+        tok = self.tokens.get(account["cookie"])
+        req = urllib.request.Request(
+            url, data=json.dumps(obj, separators=(",", ":")).encode("utf-8"),
+            method="POST")
+        req.add_header("Authorization", "Bearer " + tok)
+        req.add_header("User-Agent", UA)
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Origin", "https://www.dzmm.ai")
+        req.add_header("Referer", "https://www.dzmm.ai/tasks")
+        req.add_header("Sec-Fetch-Site", "same-origin")
+        ctx = self._ssl_ctx()
+        with urllib.request.urlopen(req, timeout=self.cfg.request_timeout, context=ctx) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
+    def tasks(self, account: dict) -> list[dict]:
+        """任务列表（含 canClaim/claimed/reward/creditType/status）。"""
+        try:
+            d = self._trpc_get(self.cfg.tasks_url, account)
+            if isinstance(d, dict):
+                return d.get("tasks", []) or []
+            if isinstance(d, list):
+                return d
+            return []
+        except Exception as e:
+            log(f"tasks 查询失败: {e}", "WARN")
+            return []
+
+    def claim(self, account: dict, task_key: str) -> dict:
+        """领取单个任务奖励（tasks.claim {taskKey}）。"""
+        try:
+            d = self._trpc_post(self.cfg.claim_url, {"taskKey": task_key}, account)
+            out = d.get("result", {}).get("data", {}).get("json", d)
+            if "error" in d.get("result", {}).get("data", {}).get("json", {}):
+                ej = d["result"]["data"]["json"]["error"]
+                msg = (ej.get("json", {}) or {}).get("message", str(ej)) if isinstance(ej, dict) else str(ej)
+                return {"success": False, "taskKey": task_key, "message": msg}
+            if d.get("result", {}).get("data", {}).get("json", {}).get("errors"):
+                er = d["result"]["data"]["json"]["errors"][0]
+                return {"success": False, "taskKey": task_key,
+                        "message": er.get("message", str(er))}
+            return {"success": bool(out.get("success", True)),
+                    "taskKey": task_key, "reward": out.get("reward"),
+                    "message": out.get("message", ""), "data": out}
+        except urllib.error.HTTPError as e:
+            return {"success": False, "taskKey": task_key,
+                    "message": f"HTTP {e.code}: " + e.read().decode("utf-8", "replace")[:150]}
+        except Exception as e:
+            return {"success": False, "taskKey": task_key, "message": str(e)}
+
+    def claim_available(self, account: dict) -> list[dict]:
+        """领取所有 canClaim=true 的积分任务（签到时的附赠领取）。"""
+        results = []
+        try:
+            for t in self.tasks(account):
+                key = t.get("key", "")
+                # daily_checkin 必须走签到两步流程，不能通用 claim
+                if key == "daily_checkin":
+                    continue
+                if t.get("canClaim") and not t.get("claimed"):
+                    r = self.claim(account, key)
+                    r["title"] = t.get("title", "")
+                    r["reward"] = r.get("reward") or t.get("reward")
+                    results.append(r)
+                    time.sleep(0.4)  # 低速串行，避免 429
+        except Exception as e:
+            results.append({"success": False, "message": str(e)})
+        return results
 
 # ------------------------------------------------------ 请求/响应 转换
 
@@ -560,13 +651,17 @@ class Handler(BaseHTTPRequestHandler):
             self._status()
         elif path.endswith("/accounts"):
             self._accounts()
+        elif path.endswith("/accounts/detail"):
+            self._accounts_detail()
         elif path.endswith("/quota"):
             self._quota()
         elif path.endswith("/images/get"):
             self._image_get(raw)
         else:
-            self._err(404, "可用: GET /v1/models /v1/status /v1/accounts /v1/quota, "
-                           "POST /v1/chat/completions /v1/images/generations /v1/checkin")
+            self._err(404, "可用: GET /v1/models /v1/status /v1/accounts "
+                           "/v1/accounts/detail /v1/quota, "
+                           "POST /v1/chat/completions /v1/images/generations "
+                           "/v1/checkin /v1/checkin/all /v1/config/port")
 
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/")
@@ -574,10 +669,15 @@ class Handler(BaseHTTPRequestHandler):
             self._chat()
         elif path.endswith("/images/generations"):
             self._images()
+        elif path.endswith("/checkin/all"):
+            self._checkin_all()
         elif path.endswith("/checkin"):
             self._checkin()
+        elif path.endswith("/config/port"):
+            self._set_port()
         else:
-            self._err(404, "仅支持 POST /v1/chat/completions /v1/images/generations /v1/checkin")
+            self._err(404, "仅支持 POST /v1/chat/completions /v1/images/generations "
+                           "/v1/checkin /v1/checkin/all /v1/config/port")
 
     def _account(self):
         assert STATE.cfg is not None
@@ -721,7 +821,83 @@ class Handler(BaseHTTPRequestHandler):
         if acc is None:
             self._err(503, "配置中没有可用账号")
             return
-        self._json(200, STATE.up.checkin(acc))
+        r = STATE.up.checkin(acc)
+        # 签到成功后，顺带把可领取的积分任务一起领了
+        if r.get("success") or r.get("alreadyCheckedIn"):
+            try:
+                r["claimed"] = STATE.up.claim_available(acc)
+            except Exception as e:
+                r["claimed"] = [{"success": False, "message": str(e)}]
+        self._json(200, r)
+
+    def _checkin_all(self):
+        """签到 + 领取全部可领积分任务（可对指定 label 或当前号）。"""
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        except Exception:
+            body = {}
+        label = body.get("label", "")
+        if label:
+            acc = STATE.cfg.account_by_label(label) if STATE.cfg else None
+        else:
+            acc = self._account()
+        if acc is None:
+            self._err(503, "没有可用账号")
+            return
+        signin = STATE.up.checkin(acc)
+        claimed = STATE.up.claim_available(acc)
+        bal = STATE.up.balance(acc)
+        self._json(200, {"label": acc.get("label", ""), "signin": signin,
+                         "claimed": claimed, "balance": {
+                             "permanent": (bal or {}).get("credit"),
+                             "temporary": (bal or {}).get("bonusCredit"),
+                             "total": (bal or {}).get("total")}})
+
+    def _set_port(self):
+        """设置监听端口（写入 config，重启生效）。"""
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            port = int(body.get("port"))
+            STATE.cfg.set_port(port)
+            self._json(200, {"success": True, "port": port,
+                             "note": "已保存，重启代理后生效"})
+        except Exception as e:
+            self._err(400, f"端口设置失败: {e}")
+
+    def _accounts_detail(self):
+        """批量检测所有账号：剩余积分（区分永久/临时）+ 生图次数。"""
+        out = []
+        for a in (STATE.cfg.accounts if STATE.cfg else []):
+            label = a.get("label", "")
+            enabled = a.get("enabled", True)
+            item = {"label": label, "enabled": enabled,
+                    "permanent": None, "temporary": None, "total": None,
+                    "image_remaining": None, "image_limit": None,
+                    "expiring_soon": None, "error": None}
+            try:
+                bal = STATE.up.balance(a)
+                if bal:
+                    item["permanent"] = bal.get("credit")
+                    item["temporary"] = bal.get("bonusCredit")
+                    item["total"] = bal.get("total")
+                    nx = bal.get("nextExpiring")
+                    if isinstance(nx, dict):
+                        item["expiring_soon"] = {"amount": nx.get("amount"),
+                                                 "expireAt": nx.get("expireAt")}
+                q = STATE.up.quota(a)
+                for x in q or []:
+                    if isinstance(x, dict) and x.get("id") == "image_generation":
+                        item["image_remaining"] = x.get("remaining")
+                        item["image_limit"] = x.get("limit")
+                        break
+            except Exception as e:
+                item["error"] = str(e)[:120]
+            out.append(item)
+            time.sleep(0.15)  # 低速串行
+        self._json(200, {"accounts": out,
+                         "active": (self._account() or {}).get("label", "")})
 
     def _accounts(self):
         arr = []
