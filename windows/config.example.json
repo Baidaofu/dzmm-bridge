@@ -1,0 +1,11 @@
+{
+  "listen": {"host": "127.0.0.1", "port": 8787},
+  "upstream": {"base": "https://www.dzmm.ai"},
+  "request_timeout_seconds": 120,
+  "verify_tls": true,
+  "verbose": false,
+  "active": "",
+  "accounts": [
+    {"label": "我的号1", "cookie": "base64-<你的 sb-rls-auth-token>", "enabled": true}
+  ]
+}
