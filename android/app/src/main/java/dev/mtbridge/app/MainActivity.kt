@@ -196,6 +196,43 @@ class MainActivity : ComponentActivity() {
         }
 
 
+        /** 单独测试一个账号：token 有效性 + 永久/临时积分 + 生图次数。 */
+        fun testOneAccount(acc: Account) {
+            probing = true
+            scope.launch {
+                val r = withContext(Dispatchers.IO) {
+                    val sb = StringBuilder("【${acc.displayName}】 ")
+                    val chk = MiniTavernApi.checkToken(acc.uuid)
+                    if (chk.isFailure) {
+                        val e = chk.exceptionOrNull()
+                        val code = (e as? MiniTavernApi.UpstreamHttpError)?.code
+                        sb.append("token 失效").append(code?.let { "(HTTP $it)" } ?: "")
+                            .append("，请更换 cookie")
+                        return@withContext sb.toString()
+                    }
+                    sb.append("token OK · ")
+                    val bal = MiniTavernApi.balance(acc.uuid).getOrNull()
+                    if (bal == null) {
+                        sb.append("额度查询失败")
+                        return@withContext sb.toString()
+                    }
+                    sb.append("永久 ").append(bal.optDouble("credit", 0.0))
+                        .append(" / 临时 ").append(bal.optDouble("bonusCredit", 0.0))
+                        .append(" / 共 ").append(bal.optDouble("total", 0.0))
+                    val q = MiniTavernApi.quotaOverview(acc.uuid).getOrNull()
+                    q?.optJSONObject("image_generation")?.let {
+                        sb.append(" · 生图 ").append(it.optInt("remaining", -1))
+                            .append("/").append(it.optInt("limit", -1))
+                    }
+                    sb.toString()
+                }
+                probing = false
+                LogBus.event("单号测试", r, LogEntry.Level.INFO)
+                snackbar.showSnackbar(r)
+            }
+        }
+
+
         Scaffold(
             // 窗口是 edge-to-edge（导航栏透明），Scaffold 默认会消费系统底部
             // inset 并把它算成内容区的 padding，而 NavigationBar 默认又不
@@ -308,7 +345,7 @@ class MainActivity : ComponentActivity() {
                         models = models,
                         quotaModel = quotaModel,
                         onSelectQuotaModel = { quotaModel = it },
-                        onProbeAccount = { a -> refreshQuota(quotaModel, a) },
+                        onProbeAccount = { a -> testOneAccount(a) },
                         rootOk = rootOk,
                         scanning = scanning,
                         onScan = { scanNow() },

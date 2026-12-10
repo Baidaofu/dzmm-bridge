@@ -39,10 +39,18 @@
 | POST | `/v1/checkin` | 每日签到 + 自动领取可领积分任务 |
 | POST | `/v1/checkin/all` | 签到+领奖（body `{"label":"号1"}`，不传则当前号） |
 | GET | `/v1/quota` | 生图次数/搜索次数/积分 |
-| GET | `/v1/accounts/detail` | 批量查所有号：永久积分/临时积分/生图次数 |
+| GET | `/v1/accounts/detail` | 批量查所有号：永久积分/临时积分/生图次数；加 `?label=号1` 只查单个号 |
+| POST | `/v1/accounts/probe` | 单号对话探测（body `{"label":"号1","text":"hi"}`），返回 HTTP 状态/回复/调用前后积分，诊断 402 |
 | POST | `/v1/config/port` | 改监听端口（body `{"port":8787}`，重启生效） |
 | GET | `/v1/status` | 状态（含配额） |
 | GET | `/v1/images/get?url=...` | 图片下载代理 |
+
+## v1.2.0 新增
+
+- **单独测试账号**：GUI 加「测试选中号」按钮，只测选中的那一个号（token 有效性 + 永久/临时积分 + 生图/对话额度），失效号明确提示 HTTP 401 / 更换 cookie，无需再全量测额度。
+- **402 诊断**：GUI 加「测对话(402诊断)」按钮 / API `POST /v1/accounts/probe`，对单号发一次极短输入，展示调用前后积分差，用来区分"余额真不足"与"输入过长预扣导致 402"。
+- **积分精度修正**：Android 端积分从 `optInt` 改为 `optDouble`，小数积分（如 3.46）不再被截断成 3。
+- 说明：dzmm 对话按**输入长度预扣积分**，余额不足直接返回 `402 QUOTA_EXHAUSTED`；酒馆会把人设+世界书+历史全塞进 messages，容易触发。建议缩短上下文或换高余额账号。
 
 ## v1.1.0 新增
 

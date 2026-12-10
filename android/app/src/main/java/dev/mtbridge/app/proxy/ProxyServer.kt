@@ -97,11 +97,13 @@ class ProxyServer(
                 req.method == "GET" && path.endsWith("/models") -> serveModels(out, path)
                 req.method == "GET" && path.contains("/models/") -> serveModel(out, path)
                 req.method == "GET" && path.endsWith("/accounts/detail") ->
-                    serveAccountsDetail(out)
+                    serveAccountsDetail(out, req.path)
                 req.method == "GET" && path.endsWith("/quota") ->
                     serveQuota(out)
                 req.method == "GET" && (path.endsWith("/status") || path == "/") ->
                     serveStatus(out)
+                req.method == "POST" && path.endsWith("/accounts/probe") ->
+                    serveProbe(out, req.body)
                 req.method == "POST" && path.endsWith("/chat/completions") ->
                     serveChat(out, req.body)
                 req.method == "POST" && path.endsWith("/images/generations") ->
@@ -319,35 +321,130 @@ class ProxyServer(
         json(out, 200, obj)
     }
 
-    /** GET /v1/accounts/detail — 批量查所有账号额度（永久/临时积分+生图次数）。 */
-    private fun serveAccountsDetail(out: java.io.OutputStream) {
+    /** 查单个账号额度明细；token 失效会在 token 字段标注。 */
+    private fun detailOne(acc: Account): JSONObject {
+        val item = JSONObject()
+        item.put("label", acc.displayName)
+        item.put("enabled", java.lang.Boolean.TRUE)
+        item.put("permanent", JSONObject.NULL)
+        item.put("temporary", JSONObject.NULL)
+        item.put("total", JSONObject.NULL)
+        item.put("image_remaining", JSONObject.NULL)
+        item.put("image_limit", JSONObject.NULL)
+        item.put("token", "unknown")
+        item.put("error", JSONObject.NULL)
+        // 强制刷新 token：失效 cookie（如账户5）在这里抛 401
+        val chk = MiniTavernApi.checkToken(acc.uuid)
+        if (chk.isFailure) {
+            val e = chk.exceptionOrNull()
+            val code = (e as? MiniTavernApi.UpstreamHttpError)?.code
+            val tokenState = if (code != null) "HTTP $code" else "error"
+            item.put("token", tokenState)
+            item.put("error", "token 刷新失败" + (code?.let { " HTTP $it" } ?: "") + "（cookie 可能已失效）")
+            return item
+        }
+        item.put("token", "ok")
+        try {
+            val bal = MiniTavernApi.balance(acc.uuid).getOrNull()
+            if (bal != null) {
+                item.put("permanent", bal.optDouble("credit", 0.0))
+                item.put("temporary", bal.optDouble("bonusCredit", 0.0))
+                item.put("total", bal.optDouble("total", 0.0))
+            }
+            val q = MiniTavernApi.quotaOverview(acc.uuid).getOrNull()
+            q?.optJSONObject("image_generation")?.let {
+                item.put("image_remaining", it.optInt("remaining", -1))
+                item.put("image_limit", it.optInt("limit", -1))
+            }
+        } catch (e: Exception) {
+            item.put("error", "额度查询失败: ${e.message?.take(80)}")
+        }
+        return item
+    }
+
+    /** GET /v1/accounts/detail[?label=xxx] — 单个或批量查账号额度。 */
+    private fun serveAccountsDetail(out: java.io.OutputStream, fullPath: String) {
+        val qs = fullPath.substringAfter('?', "")
+        var only: String? = null
+        for (pair in qs.split('&')) {
+            val kv = pair.split('=', limit = 2)
+            if (kv.size == 2 && kv[0] == "label") {
+                only = java.net.URLDecoder.decode(kv[1], "UTF-8")
+            }
+        }
+        val accounts = allAccounts()
         val arr = JSONArray()
-        for (acc in allAccounts()) {
-            val item = JSONObject()
-            item.put("label", acc.displayName)
-            item.put("enabled", java.lang.Boolean.TRUE)
-            item.put("permanent", JSONObject.NULL)
-            item.put("temporary", JSONObject.NULL)
-            item.put("total", JSONObject.NULL)
-            item.put("image_remaining", JSONObject.NULL)
-            item.put("image_limit", JSONObject.NULL)
-            try {
-                val bal = MiniTavernApi.balance(acc.uuid).getOrNull()
-                if (bal != null) {
-                    item.put("permanent", bal.optInt("credit"))
-                    item.put("temporary", bal.optInt("bonusCredit"))
-                    item.put("total", bal.optInt("total"))
-                }
-                val q = MiniTavernApi.quotaOverview(acc.uuid).getOrNull()
-                q?.optJSONObject("image_generation")?.let {
-                    item.put("image_remaining", it.optInt("remaining"))
-                    item.put("image_limit", it.optInt("limit"))
-                }
-            } catch (_: Exception) {}
-            arr.put(item)
-            Thread.sleep(150)
+        if (only != null) {
+            val acc = accounts.firstOrNull { it.displayName == only || it.label == only }
+            if (acc == null) {
+                json(out, 404, JSONObject().put("error", "找不到账号 label=$only"))
+                return
+            }
+            arr.put(detailOne(acc))
+        } else {
+            for (acc in accounts) {
+                arr.put(detailOne(acc))
+                Thread.sleep(150)
+            }
         }
         json(out, 200, JSONObject().put("accounts", arr))
+    }
+
+    /** POST /v1/accounts/probe — 对单账号发一次极短 chat，诊断"有分却402"。 */
+    private fun serveProbe(out: java.io.OutputStream, bodyStr: String) {
+        val body = runCatching { JSONObject(bodyStr) }.getOrDefault(JSONObject())
+        val label = body.optString("label", "")
+        val accounts = allAccounts()
+        val acc = if (label.isNotBlank())
+            accounts.firstOrNull { it.displayName == label || it.label == label }
+        else activeAccount()
+        if (acc == null) {
+            json(out, 503, JSONObject().put("error", "没有可用账号"))
+            return
+        }
+        val text = body.optString("text", "hi").ifBlank { "hi" }.take(200)
+        val before = MiniTavernApi.balance(acc.uuid).getOrDefault(JSONObject())
+        val r = JSONObject()
+        r.put("label", acc.displayName)
+        r.put("input_chars", text.length)
+        r.put("before", JSONObject()
+            .put("credit", before.optDouble("credit", 0.0))
+            .put("bonusCredit", before.optDouble("bonusCredit", 0.0)))
+        val payload = JSONObject()
+            .put("model", "default")
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", text)))
+        val res = MiniTavernApi.openChat(acc.uuid, acc.clientId, payload)
+        if (res.isFailure) {
+            val e = res.exceptionOrNull()
+            val code = (e as? MiniTavernApi.UpstreamHttpError)?.code ?: 0
+            r.put("ok", java.lang.Boolean.FALSE)
+            r.put("http_status", code)
+            r.put("error", e?.message?.take(300) ?: "")
+        } else {
+            val up = res.getOrNull()!!
+            val raw = up.collectRaw()
+            up.close()
+            val sb = StringBuilder()
+            for (line in raw.lineSequence()) {
+                val t = line.trim()
+                if (!t.startsWith("data:")) continue
+                val p = t.removePrefix("data:").trim()
+                if (p == "[DONE]" || !p.startsWith("{")) continue
+                val o = runCatching { JSONObject(p) }.getOrNull() ?: continue
+                val ch = o.optJSONArray("choices") ?: continue
+                for (i in 0 until ch.length()) {
+                    sb.append(ch.optJSONObject(i)?.optJSONObject("delta")?.optString("content", "") ?: "")
+                }
+            }
+            r.put("ok", java.lang.Boolean.TRUE)
+            r.put("http_status", 200)
+            r.put("reply_preview", sb.toString().take(80))
+        }
+        val after = MiniTavernApi.balance(acc.uuid).getOrDefault(JSONObject())
+        r.put("after", JSONObject()
+            .put("credit", after.optDouble("credit", 0.0))
+            .put("bonusCredit", after.optDouble("bonusCredit", 0.0)))
+        json(out, 200, r)
     }
 
     /** GET /v1/images/get?url=/api/draw/image/... — 图片下载代理。 */

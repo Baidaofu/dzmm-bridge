@@ -95,12 +95,13 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: dzmm-bridge v1.1.0
+          tag_name: v1.2.0
+          name: dzmm-bridge v1.2.0
           body: |
             Windows EXE + Android APK, built by GitHub Actions.
             - Windows: dzmm-bridge-windows.exe
             - Android: dzmm-bridge-android.apk
             手动填入自己的 dzmm.ai 游客 cookie 使用。
+            v1.2.0: 单独测试账号 / 402 诊断 / 积分精度修正。
           files: release/*
           generate_release_notes: true

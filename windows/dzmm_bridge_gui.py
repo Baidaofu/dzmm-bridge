@@ -12,6 +12,7 @@ import queue
 import sys
 import threading
 import time
+import urllib.error
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -106,6 +107,7 @@ class App:
         ttk.Button(btns, text="删除", command=self._delete).pack(side="left", padx=2)
         ttk.Button(btns, text="删除全部", command=self._clear).pack(side="left", padx=2)
         ttk.Button(btns, text="批量查额度", command=self._batch_quota).pack(side="left", padx=2)
+        ttk.Button(btns, text="测试选中号", command=self._test_one).pack(side="left", padx=2)
         ttk.Button(btns, text="导入", command=self._import).pack(side="left", padx=2)
         ttk.Button(btns, text="导出", command=self._export).pack(side="left", padx=2)
 
@@ -119,7 +121,8 @@ class App:
         ttk.Button(quota, text="刷新额度", command=self._refresh_quota).grid(row=1, column=0, padx=2, pady=6)
         ttk.Button(quota, text="生图…", command=self._draw_gui).grid(row=1, column=1, padx=2, pady=6)
         ttk.Button(quota, text="签到+领奖", command=self._checkin_gui).grid(row=1, column=2, padx=2, pady=6)
-        ttk.Button(quota, text="复制生图地址", command=self._copy_img_addr).grid(row=1, column=3, padx=2, pady=6)
+        ttk.Button(quota, text="测对话(402诊断)", command=self._probe_gui).grid(row=1, column=3, padx=2, pady=6)
+        ttk.Button(quota, text="复制生图地址", command=self._copy_img_addr).grid(row=1, column=4, padx=2, pady=6)
 
         logf = ttk.LabelFrame(self.root, text="日志", padding=6)
         logf.pack(fill="both", expand=True, padx=10, pady=(4, 10))
@@ -335,6 +338,99 @@ class App:
                 time.sleep(0.15)
             self.q.put(f"批量查询完成，成功 {ok}/{len(self.cfg.accounts)}")
             self.root.after(0, self._reload_table)
+        self._bg(work)
+
+    def _test_one(self):
+        """只测试表格里选中的那一个账号：token 有效性 + 额度，不碰其他号。"""
+        a = self._selected()
+        if not a:
+            messagebox.showinfo("提示", "请先在账号表里点选一个账号（单击选中行）")
+            return
+        label = a.get("label", "")
+        self._log(f"单独测试 {label} …")
+        self.quota_var.set(f"测试 {label} 中…")
+
+        def work():
+            up = core.Upstream(self.cfg)
+            lines = [f"账号 {label}:"]
+            try:
+                up.tokens.get(a["cookie"], force=True)
+                lines.append("  token: OK")
+            except urllib.error.HTTPError as e:
+                lines.append(f"  token: 失效 HTTP {e.code}（cookie 需更换）")
+                self.q.put(" | ".join(lines))
+                self.root.after(0, lambda: self.quota_var.set(" / ".join(lines)))
+                return
+            except Exception as e:
+                lines.append(f"  token: 失败 {str(e)[:60]}")
+            try:
+                bal = up.balance(a) or {}
+                lines.append(f"  永久积分 {bal.get('credit')} / 临时 {bal.get('bonusCredit')}"
+                             f" / 共 {bal.get('total')}")
+                nx = bal.get("nextExpiring")
+                if isinstance(nx, dict):
+                    lines.append(f"  即将过期 {nx.get('amount')}（{nx.get('expireAt')}）")
+                q = up.quota(a) or []
+                image = next((x for x in q if isinstance(x, dict)
+                              and x.get("id") == "image_generation"), {})
+                lines.append(f"  生图 {image.get('remaining')}/{image.get('limit')}")
+                cq = up.chat_quotas(a) or {}
+                tq = (cq.get("quotas") or {}).get("turbo", {}) if isinstance(cq, dict) else {}
+                lines.append(f"  对话turbo {tq.get('remaining')}/{tq.get('total')}")
+                a["_quota"] = {"permanent": bal.get("credit"),
+                               "temporary": bal.get("bonusCredit"),
+                               "total": bal.get("total"),
+                               "image_remaining": image.get("remaining"),
+                               "image_limit": image.get("limit")}
+                a["_checked"] = True
+                self.root.after(0, self._reload_table)
+            except Exception as e:
+                lines.append(f"  额度查询失败: {str(e)[:60]}")
+            text = "  ·  ".join(lines)
+            self.q.put(text)
+            self.root.after(0, lambda: self.quota_var.set(text))
+
+        self._bg(work)
+
+    def _probe_gui(self):
+        """对选中账号（无选中则当前号）发一次极短 chat，诊断 402 是余额真不足还是输入过长预扣。"""
+        a = self._selected() or self.cfg.active_account()
+        if not a:
+            messagebox.showinfo("提示", "没有可用账号")
+            return
+        label = a.get("label", "")
+        self.quota_var.set(f"测对话 {label} 中…")
+        self._log(f"对话探测 {label}（短输入 hi）…")
+
+        def work():
+            up = core.Upstream(self.cfg)
+            try:
+                before = up.balance(a) or {}
+                obj = {"model": "default", "messages": [{"role": "user", "content": "hi"}]}
+                status, resp = up.open_chat(a, obj["messages"], "default")
+                raw = resp.read()
+                resp.close()
+                content = ""
+                for line in raw.splitlines():
+                    if line.startswith(b"data:"):
+                        try:
+                            o = json.loads(line[5:].strip())
+                            for ch in o.get("choices", []):
+                                content += ch.get("delta", {}).get("content", "")
+                        except Exception:
+                            pass
+                after = up.balance(a) or {}
+                used = (before.get("bonusCredit") or 0) - (after.get("bonusCredit") or 0)
+                text = (f"{label}: 对话 OK (HTTP {status})，回复“{content[:30]}…” "
+                        f"临时分 {before.get('bonusCredit')}→{after.get('bonusCredit')}（扣{used:.2f}）")
+            except urllib.error.HTTPError as e:
+                eb = e.read().decode("utf-8", "replace")
+                text = f"{label}: 对话失败 HTTP {e.code} {eb[:120]}"
+            except Exception as e:
+                text = f"{label}: 对话异常 {type(e).__name__}: {str(e)[:100]}"
+            self.q.put(text)
+            self.root.after(0, lambda: self.quota_var.set(text))
+
         self._bg(work)
 
     def _set_port(self):

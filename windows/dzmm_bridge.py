@@ -33,6 +33,7 @@ import sys
 import time
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -652,7 +653,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith("/accounts"):
             self._accounts()
         elif path.endswith("/accounts/detail"):
-            self._accounts_detail()
+            self._accounts_detail(raw)
         elif path.endswith("/quota"):
             self._quota()
         elif path.endswith("/images/get"):
@@ -675,9 +676,11 @@ class Handler(BaseHTTPRequestHandler):
             self._checkin()
         elif path.endswith("/config/port"):
             self._set_port()
+        elif path.endswith("/accounts/probe"):
+            self._probe_account()
         else:
             self._err(404, "仅支持 POST /v1/chat/completions /v1/images/generations "
-                           "/v1/checkin /v1/checkin/all /v1/config/port")
+                           "/v1/checkin /v1/checkin/all /v1/config/port /v1/accounts/probe")
 
     def _account(self):
         assert STATE.cfg is not None
@@ -866,38 +869,115 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._err(400, f"端口设置失败: {e}")
 
-    def _accounts_detail(self):
-        """批量检测所有账号：剩余积分（区分永久/临时）+ 生图次数。"""
+    def _detail_one(self, a: dict) -> dict:
+        """查单个账号的额度明细；token 失效会在 error 里标注。"""
+        item = {"label": a.get("label", ""), "enabled": a.get("enabled", True),
+                "permanent": None, "temporary": None, "total": None,
+                "image_remaining": None, "image_limit": None,
+                "expiring_soon": None, "token": "unknown", "error": None}
+        try:
+            # 先强制刷新 token：失效 cookie（如账户5）会在这里抛 401
+            STATE.up.tokens.get(a["cookie"], force=True)
+            item["token"] = "ok"
+        except urllib.error.HTTPError as e:
+            item["token"] = f"HTTP {e.code}"
+            item["error"] = f"token 刷新失败 HTTP {e.code}（cookie 可能已失效）"
+            return item
+        except Exception as e:
+            item["token"] = "error"
+            item["error"] = f"token 刷新失败: {str(e)[:80]}"
+            return item
+        try:
+            bal = STATE.up.balance(a)
+            if bal:
+                item["permanent"] = bal.get("credit")
+                item["temporary"] = bal.get("bonusCredit")
+                item["total"] = bal.get("total")
+                nx = bal.get("nextExpiring")
+                if isinstance(nx, dict):
+                    item["expiring_soon"] = {"amount": nx.get("amount"),
+                                             "expireAt": nx.get("expireAt")}
+            q = STATE.up.quota(a)
+            for x in q or []:
+                if isinstance(x, dict) and x.get("id") == "image_generation":
+                    item["image_remaining"] = x.get("remaining")
+                    item["image_limit"] = x.get("limit")
+                    break
+            cq = STATE.up.chat_quotas(a) or {}
+            item["chat_quotas"] = cq.get("quotas") if isinstance(cq, dict) else None
+        except Exception as e:
+            item["error"] = (item.get("error") or "") + f" 额度查询失败: {str(e)[:80]}"
+        return item
+
+    def _accounts_detail(self, raw: str = ""):
+        """检测账号额度（区分永久/临时）+ 生图次数 + token 有效性。
+        ?label=xxx 只查单个账号；不带 label 则低速串行查全部。
+        """
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+        only = (qs.get("label") or [None])[0]
+        if only:
+            acc = STATE.cfg.account_by_label(only) if STATE.cfg else None
+            if acc is None:
+                self._err(404, f"找不到账号 label={only}")
+                return
+            self._json(200, {"accounts": [self._detail_one(acc)],
+                             "active": (self._account() or {}).get("label", "")})
+            return
         out = []
         for a in (STATE.cfg.accounts if STATE.cfg else []):
-            label = a.get("label", "")
-            enabled = a.get("enabled", True)
-            item = {"label": label, "enabled": enabled,
-                    "permanent": None, "temporary": None, "total": None,
-                    "image_remaining": None, "image_limit": None,
-                    "expiring_soon": None, "error": None}
-            try:
-                bal = STATE.up.balance(a)
-                if bal:
-                    item["permanent"] = bal.get("credit")
-                    item["temporary"] = bal.get("bonusCredit")
-                    item["total"] = bal.get("total")
-                    nx = bal.get("nextExpiring")
-                    if isinstance(nx, dict):
-                        item["expiring_soon"] = {"amount": nx.get("amount"),
-                                                 "expireAt": nx.get("expireAt")}
-                q = STATE.up.quota(a)
-                for x in q or []:
-                    if isinstance(x, dict) and x.get("id") == "image_generation":
-                        item["image_remaining"] = x.get("remaining")
-                        item["image_limit"] = x.get("limit")
-                        break
-            except Exception as e:
-                item["error"] = str(e)[:120]
-            out.append(item)
+            out.append(self._detail_one(a))
             time.sleep(0.15)  # 低速串行
         self._json(200, {"accounts": out,
                          "active": (self._account() or {}).get("label", "")})
+
+    def _probe_account(self):
+        """对单个账号做一次极短 chat 探测，返回能否对话及扣费前后余额。
+        用于定位"有积分却 402"——长输入预扣不足时，短输入仍可取 200。
+        body: {label?, text?}  不传 label 用当前 active。
+        """
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        except Exception:
+            body = {}
+        label = body.get("label", "")
+        acc = (STATE.cfg.account_by_label(label) if STATE.cfg else None) if label else self._account()
+        if acc is None:
+            self._err(503, "没有可用账号")
+            return
+        text = str(body.get("text") or "hi")[:200]
+        before = STATE.up.balance(acc) or {}
+        obj = {"model": "default", "messages": [{"role": "user", "content": text}]}
+        r = {"label": acc.get("label", ""), "input_chars": len(text),
+             "before": {"credit": before.get("credit"),
+                        "bonusCredit": before.get("bonusCredit"),
+                        "total": before.get("total")}}
+        try:
+            status, resp = STATE.up.open_chat(acc, obj["messages"], "default")
+            raw = resp.read()
+            resp.close()
+            # 取一小段输出内容
+            content = ""
+            for line in raw.splitlines():
+                if line.startswith(b"data:"):
+                    try:
+                        o = json.loads(line[5:].strip())
+                        for ch in o.get("choices", []):
+                            content += ch.get("delta", {}).get("content", "")
+                    except Exception:
+                        pass
+            r.update({"ok": True, "http_status": status,
+                      "reply_preview": content[:80]})
+        except urllib.error.HTTPError as e:
+            eb = e.read().decode("utf-8", "replace")
+            r.update({"ok": False, "http_status": e.code, "error": eb[:300]})
+        except Exception as e:
+            r.update({"ok": False, "error": f"{type(e).__name__}: {e}"})
+        after = STATE.up.balance(acc) or {}
+        r["after"] = {"credit": after.get("credit"),
+                      "bonusCredit": after.get("bonusCredit"),
+                      "total": after.get("total")}
+        self._json(200, r)
 
     def _accounts(self):
         arr = []

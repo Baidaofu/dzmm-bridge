@@ -93,6 +93,9 @@ object MiniTavernApi {
         return tok
     }
 
+    /** 强制刷新 token 验证账号是否有效（失效 cookie 会抛 UpstreamHttpError(401)）。 */
+    fun checkToken(cookie: String): Result<String> = runCatching { token(cookie, force = true) }
+
     fun fetchModels(clientId: String): Result<List<RemoteModel>> = runCatching {
         listOf(RemoteModel(id = "default", name = "dzmm (default)",
                            description = "dzmm.ai 角色扮演 / 对话", consumeRate = 1))
@@ -185,6 +188,19 @@ object MiniTavernApi {
         val isEventStream: Boolean
             get() = contentType.substringBefore(';').trim()
                 .equals("text/event-stream", ignoreCase = true)
+
+        /** 读完剩余 SSE 原始文本（仅用于探测/诊断，不用于正常转发）。 */
+        fun collectRaw(): String {
+            val sb = StringBuilder()
+            try {
+                var line = reader.readLine()
+                while (line != null) {
+                    sb.append(line).append('\n')
+                    line = reader.readLine()
+                }
+            } catch (_: Exception) {}
+            return sb.toString()
+        }
 
         override fun close() {
             runCatching { reader.close() }
